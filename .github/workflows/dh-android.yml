@@ -54,8 +54,8 @@ jobs:
           mkdir -p work && cd work
 
           check_syms() {  # $1 = original del jar, $2 = el nuestro
-            { "$NM" -D --defined-only "$1" | awk '{print $3}' | grep '^Java_' || true; } | sort -u > o.sym
-            { "$NM" -D --defined-only "$2" | awk '{print $3}' | grep '^Java_' || true; } | sort -u > n.sym
+            { "$NM" -D --defined-only "$1" | awk '{print $3}' | sed 's/@.*//' | grep '^Java_' || true; } | sort -u > o.sym
+            { "$NM" -D --defined-only "$2" | awk '{print $3}' | sed 's/@.*//' | grep '^Java_' || true; } | sort -u > n.sym
             MISSING=$(comm -23 o.sym n.sym)
             if [ -n "$MISSING" ]; then
               echo "::error::Faltan funciones JNI en $2:"; echo "$MISSING"; return 1
