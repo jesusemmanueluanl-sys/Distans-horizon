@@ -122,6 +122,10 @@ jobs:
             -e 's#com/github/luben/zstd#dhcomgithubluben/zstd#g' \
             -e 's/com\.github\.luben\.zstd/dhcomgithubluben.zstd/g'
 
+          # ZstdVersion normalmente la genera Gradle; la creamos a mano
+          mkdir -p src/main/java/dhcomgithubluben/zstd/util
+          printf 'package dhcomgithubluben.zstd.util;\npublic class ZstdVersion { public static final String VERSION = "%s"; }\n' "$ZV" > src/main/java/dhcomgithubluben/zstd/util/ZstdVersion.java
+
           mkdir -p hdr cls
           find src/main/java -name '*.java' ! -name module-info.java > jsrc.txt
           javac -nowarn -proc:none -h hdr -d cls @jsrc.txt
