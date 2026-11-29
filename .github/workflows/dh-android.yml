@@ -1,0 +1,159 @@
+name: DH Android
+
+# Compila las librerías nativas de SQLite y zstd para Android (aarch64, bionic)
+# y las mete en el jar de Distant Horizons. Sin dependencias de glibc/Linux.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jar_url:
+        description: "URL directa del jar (opcional). Si se deja vacío usa el último Release de este repo"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Descargar el jar original
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JAR_URL: ${{ inputs.jar_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p in out
+          if [ -n "$JAR_URL" ]; then
+            curl -fL -o in/dh.jar "$JAR_URL"
+          else
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern '*.jar' --dir in
+            mv in/*.jar in/dh.jar
+          fi
+          ls -la in
+
+      - name: Compilar nativos para Android y reempaquetar
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          JAR="$ROOT/in/dh.jar"
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:?no hay NDK}}"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$TC/aarch64-linux-android24-clang"
+          NM="$TC/llvm-nm"
+          RE="$TC/llvm-readelf"
+          JINC="-I$JAVA_HOME/include -I$JAVA_HOME/include/linux"
+          mkdir -p work && cd work
+
+          check_syms() {  # $1 = original del jar, $2 = el nuestro
+            { "$NM" -D --defined-only "$1" | awk '{print $3}' | grep '^Java_' || true; } | sort -u > o.sym
+            { "$NM" -D --defined-only "$2" | awk '{print $3}' | grep '^Java_' || true; } | sort -u > n.sym
+            MISSING=$(comm -23 o.sym n.sym)
+            if [ -n "$MISSING" ]; then
+              echo "::error::Faltan funciones JNI en $2:"; echo "$MISSING"; return 1
+            fi
+            echo "JNI OK en $2: $(wc -l < n.sym) funciones"
+          }
+          check_deps() {
+            if "$RE" -d "$1" | grep -Eq 'libc\.so\.6|ld-linux|libpthread\.so\.0'; then
+              echo "::error::$1 depende de glibc"; return 1
+            fi
+            "$RE" -d "$1" | grep NEEDED || true
+          }
+
+          # ================= SQLite =================
+          SQLV=$(unzip -p "$JAR" sqlite-jdbc.properties | sed -n 's/^version=//p' | tr -d '\r')
+          echo "sqlite-jdbc versión del jar: $SQLV"
+          git clone --depth 1 --branch "$SQLV" https://github.com/xerial/sqlite-jdbc.git sqlj \
+            || { echo "::warning::No existe el tag $SQLV, uso la rama principal"; git clone --depth 1 https://github.com/xerial/sqlite-jdbc.git sqlj; }
+
+          IFS=. read -r A B C D <<< "$SQLV"
+          CODE=$(printf '%d%02d%02d00' "$A" "$B" "$C")
+          for Y in 2027 2026 2025 2024; do
+            if curl -fsSL -o amal.zip "https://www.sqlite.org/$Y/sqlite-amalgamation-$CODE.zip"; then break; fi
+          done
+          [ -s amal.zip ] || { echo "::error::No encontré la amalgamación de SQLite $CODE"; exit 1; }
+          unzip -q amal.zip
+          AMAL=$(dirname "$(find . -name sqlite3.c -path '*amalgamation*' | head -1)")
+          NDB=$(find sqlj -name NativeDB.c | head -1)
+          echo "NativeDB.c: $NDB | amalgamación: $AMAL"
+
+          # Renombrar org.sqlite -> dh_sqlite (los símbolos JNI deben coincidir con el jar de DH)
+          sed -e 's#"NativeDB.h"#<jni.h>#' \
+              -e 's#org/sqlite#dh_sqlite#g' \
+              -e 's#Java_org_sqlite_#Java_dh_1sqlite_#g' "$NDB" > nativedb.c
+
+          "$CC" -shared -fPIC -O2 -fvisibility=default -Wl,-z,max-page-size=16384 -Wl,-s \
+            -DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_HAVE_ISNAN -DHAVE_USLEEP=1 \
+            -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_CORE -DSQLITE_ENABLE_FTS3 \
+            -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE \
+            -DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_MATH_FUNCTIONS \
+            -DSQLITE_ENABLE_UPDATE_DELETE_LIMIT -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_SESSION \
+            -DSQLITE_ENABLE_DESERIALIZE -DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_MEMSTATUS=0 \
+            -DSQLITE_DEFAULT_FILE_PERMISSIONS=0666 -DSQLITE_MAX_VARIABLE_NUMBER=250000 \
+            -DSQLITE_MAX_MMAP_SIZE=1099511627776 -DSQLITE_MAX_LENGTH=2147483647 \
+            -DSQLITE_MAX_COLUMN=32767 -DSQLITE_MAX_SQL_LENGTH=1073741824 \
+            -DSQLITE_MAX_FUNCTION_ARG=127 -DSQLITE_MAX_ATTACHED=125 \
+            -DSQLITE_MAX_PAGE_COUNT=4294967294 -DSQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS \
+            -I"$AMAL" $JINC -o libsqlitejdbc.so nativedb.c "$AMAL/sqlite3.c" -lm -ldl
+
+          unzip -p "$JAR" dh_sqlite/native/Linux/aarch64/libsqlitejdbc.so > orig_sqlite.so
+          check_syms orig_sqlite.so libsqlitejdbc.so
+          check_deps libsqlitejdbc.so
+
+          # ================= zstd-jni =================
+          ZV=$(unzip -l "$JAR" | grep -o 'libzstd-jni_dh-[0-9.]*-[0-9]*' | head -1 | sed 's/libzstd-jni_dh-//')
+          echo "zstd-jni versión del jar: $ZV"
+          git clone --depth 1 --branch "v$ZV" https://github.com/luben/zstd-jni.git zj \
+            || { echo "::warning::No existe el tag v$ZV, uso la rama principal"; git clone --depth 1 https://github.com/luben/zstd-jni.git zj; }
+          cd zj
+
+          # Renombrar com.github.luben.zstd -> dhcomgithubluben.zstd
+          find src/main -type f \( -name '*.c' -o -name '*.h' -o -name '*.java' \) -print0 | xargs -0 sed -i \
+            -e 's/com_github_luben_zstd/dhcomgithubluben_zstd/g' \
+            -e 's#com/github/luben/zstd#dhcomgithubluben/zstd#g' \
+            -e 's/com\.github\.luben\.zstd/dhcomgithubluben.zstd/g'
+
+          mkdir -p hdr cls
+          find src/main/java -name '*.java' ! -name module-info.java > jsrc.txt
+          javac -nowarn -proc:none -h hdr -d cls @jsrc.txt
+
+          INC=$(find src/main/native -type d | sed 's/^/-I/' | tr '\n' ' ')
+          SRC=$(find src/main/native -name '*.c' ! -path '*/legacy/*')
+          "$CC" -shared -fPIC -O2 -fvisibility=default -pthread -Wl,-z,max-page-size=16384 -Wl,-s \
+            -DZSTD_DISABLE_ASM -DZSTD_MULTITHREAD $INC -Ihdr $JINC \
+            -o "libzstd-jni_dh-$ZV.so" $SRC -lm
+
+          unzip -p "$JAR" "linux/aarch64/libzstd-jni_dh-$ZV.so" > ../orig_zstd.so
+          cd ..
+          check_syms orig_zstd.so "zj/libzstd-jni_dh-$ZV.so"
+          check_deps "zj/libzstd-jni_dh-$ZV.so"
+
+          # ================= Reempaquetar =================
+          S="$ROOT/stage"
+          mkdir -p "$S/dh_sqlite/native/Linux-Android/aarch64" "$S/dh_sqlite/native/Linux/aarch64" "$S/linux/aarch64"
+          cp libsqlitejdbc.so "$S/dh_sqlite/native/Linux-Android/aarch64/libsqlitejdbc.so"
+          cp libsqlitejdbc.so "$S/dh_sqlite/native/Linux/aarch64/libsqlitejdbc.so"
+          cp "zj/libzstd-jni_dh-$ZV.so" "$S/linux/aarch64/libzstd-jni_dh-$ZV.so"
+
+          OUT="$ROOT/out/DistantHorizons-android.jar"
+          cp "$JAR" "$OUT"
+          (cd "$S" && zip -qr "$OUT" .)
+          # lz4: sin el .so de Linux cae al modo Java puro
+          zip -qd "$OUT" 'DistantHorizons/libraries/jpountz/util/linux/aarch64/*' || true
+          unzip -tq "$OUT"
+          unzip -l "$OUT" | grep -E 'Linux-Android|linux/aarch64|Linux/aarch64' || true
+          ls -la "$ROOT/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DistantHorizons-android
+          path: out/DistantHorizons-android.jar
